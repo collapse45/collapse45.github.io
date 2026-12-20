@@ -4,6 +4,7 @@ const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'
 const storageKey = 'collapse45_reviewed_v2';
 const markersKey = 'collapse45_marker_positions_v2';
 const checksKey = 'collapse45_checks_v8';
+const kitChecksKey = 'collapse45_kit_checks_v1';
 const isAdmin = document.body.dataset.admin === 'true' && ['localhost','127.0.0.1','[::1]'].includes(location.hostname);
 const modes = ['driver','passenger','front','rear'];
 const defaultMarkers = {
@@ -16,16 +17,17 @@ const defaultMarkers = {
   front: [['CAB',50.73,31.24]],
   rear: [['REAR',52.63,32.74]]
 };
-let data, items = [], view='driver', page='map', selected='', calibrating=false, checking=false, positions={}, checked={};
+let data, items = [], view='driver', page='map', selected='', calibrating=false, checking=false, positions={}, checked={}, kitChecks={};
+const expandedKits = new Set();
 function readStorage(key, fallback) {try { const value=JSON.parse(localStorage.getItem(key));return value ?? fallback;}catch{return fallback;}}
 function store(key,value){try{localStorage.setItem(key,JSON.stringify(value));}catch{alert('This browser could not save locally. Use export to preserve your changes.');}}
-function saveItems(){rebuildKeys();store(storageKey,items);renderProgress();}
+function saveItems(){rebuildKeys();reconcileKitChecks();store(storageKey,items);renderProgress();}
 function downloadJSON(name,obj){const a=document.createElement('a');const url=URL.createObjectURL(new Blob([JSON.stringify(obj,null,2)],{type:'application/json'}));a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1500);}
 function setPage(name){page=name;document.querySelectorAll('.page').forEach(el=>el.classList.toggle('hidden',el.id!=='page-'+name));document.querySelectorAll('[data-page]').forEach(el=>el.classList.toggle('active',el.dataset.page===name));if(name==='list')renderList();if(name!=='map')closeDrawer();}
 function setView(name){if(!modes.includes(name))return;view=name;document.querySelectorAll('[data-view]').forEach(el=>el.classList.toggle('selected',el.dataset.view===name));$('rigScroller').dataset.rigView=name;$('rigScroller').scrollLeft=0;$('rigImage').src=data.rigViews[name];$('rigImage').alt='Collapse 45 '+name+' view';selected='';closeDrawer();renderMarkers();}
 function mapMarkers(){return defaultMarkers[view].map(([id,x,y])=>({id,x:(isAdmin?positions[view]?.[id]?.x:undefined)??x,y:(isAdmin?positions[view]?.[id]?.y:undefined)??y}));}
 function renderMarkers(){const container=$('hotspots');container.replaceChildren();mapMarkers().forEach(marker=>{const el=document.createElement('button');el.type='button';el.className='hotspot'+(calibrating?' calibrating':'')+(selected===marker.id?' active':'');el.textContent=marker.id;const p=compProgress(marker.id);if(p.total&&p.done===p.total)el.classList.add('complete');el.title=calibrating?'Drag marker to the corresponding compartment door':`Open ${marker.id}`;el.setAttribute('aria-label',`Compartment ${marker.id}`);el.style.left=marker.x+'%';el.style.top=marker.y+'%';let dragging=false;el.addEventListener('pointerdown',e=>{if(!calibrating)return;dragging=true;el.setPointerCapture(e.pointerId);e.preventDefault();});el.addEventListener('pointermove',e=>{if(!dragging||!calibrating)return;const rect=container.getBoundingClientRect();const x=Math.max(2,Math.min(98,100*(e.clientX-rect.left)/rect.width));const y=Math.max(9,Math.min(91,100*(e.clientY-rect.top)/rect.height));el.style.left=x+'%';el.style.top=y+'%';positions[view] ??={};positions[view][marker.id]={x:+x.toFixed(2),y:+y.toFixed(2)};});el.addEventListener('pointerup',()=>{if(dragging){dragging=false;store(markersKey,positions);$('mapStatus').textContent='Marker position saved in this browser.';}});el.addEventListener('click',()=>{if(!calibrating)openDrawer(marker.id);});container.append(el);});}
-function openDrawer(id){selected=id;renderMarkers();$('drawerId').textContent=id;$('drawerTitle').textContent=id==='CAB'?'Cab':id==='REAR'?'Rear access':`Compartment ${id}`;$('drawerSubtitle').textContent='Inventory reference · 09/19/2026';$('drawer').classList.remove('hidden');$('scrim').classList.remove('hidden');renderCompartment();}
+function openDrawer(id){selected=id;renderMarkers();$('drawerId').textContent=id;$('drawerTitle').textContent=id==='CAB'?'Cab':id==='REAR'?'Rear access':`Compartment ${id}`;$('drawerSubtitle').textContent=data?.inventoryTranscription?.sourceType==='google_sheets'?'Google Sheets master inventory · reference photo may differ':'Inventory reference · 09/19/2026';$('drawer').classList.remove('hidden');$('scrim').classList.remove('hidden');renderCompartment();}
 function closeDrawer(){$('drawer').classList.add('hidden');$('scrim').classList.add('hidden');selected='';if(data)renderMarkers();}
 function filteredByComp(){return items.filter(x=>String(x.compartment).trim().toUpperCase()===selected);}
 let rowKeys=new WeakMap();
@@ -65,63 +67,154 @@ function renderCompartmentPhoto(){
   img.onclick = () => showPhoto(path);
 }
 
-function renderCompartment(){
-  renderCompartmentPhoto();
-  renderProgress();
-  const list = filteredByComp();
-  const container = $('compartmentItems');
-  if (!list.length) {
-    container.innerHTML = '<div class="empty">Equipment list not entered for this compartment yet.</div>';
-    return;
+// Virtual kit groups leave the original inventory item records intact. They represent
+// a sealed container as one *check unit* until its contents need an item-by-item inspection.
+function kitParts(item){
+  const raw=String(item.kit||'').trim();
+  let parent=String(item.kitParent||'').trim(),section=String(item.kitSection||'').trim();
+  if(!parent && raw){
+    const delim=raw.includes(' / ')?' / ':raw.includes(' — ')?' — ':null;
+    const i=delim?raw.indexOf(delim):-1;
+    parent=i<0?raw:raw.slice(0,i);
+    if(i>=0)section=raw.slice(i+delim.length);
   }
-  // Preserve the inventory sheet order within each shelf; show no status or notes.
-  const sections = new Map();
-  list.forEach(item => {
-    const shelf = String(item.location || 'Equipment').trim() || 'Equipment';
-    if (!sections.has(shelf)) sections.set(shelf, []);
-    sections.get(shelf).push(item);
+  return parent?{parent,section}:null;
+}
+function kitKey(compartment,location,parent){
+  const norm=s=>String(s||'').trim().replace(/\s+/g,' ').toLowerCase();
+  return JSON.stringify([norm(compartment),norm(location),norm(parent)]);
+}
+function groupedEntries(records){
+  const entries=[], groups=new Map();
+  records.forEach(item=>{
+    const parts=kitParts(item);
+    if(!parts){entries.push({type:'item',item});return;}
+    const key=kitKey(item.compartment,item.location,parts.parent);
+    if(!groups.has(key)){
+      const group={type:'kit',key,compartment:item.compartment,location:item.location,name:parts.parent,members:[]};
+      groups.set(key,group);entries.push(group);
+    }
+    groups.get(key).members.push({item,section:parts.section});
   });
-  container.innerHTML = [...sections].map(([shelf, records]) => `
-    <section class="equipment-shelf">
-      <h3 class="equipment-shelf-title">${escapeHtml(shelf)}</h3>
-      <div class="equipment-shelf-list">${records.map(x => `
-        <div class="check-line equipment-row">
-          ${checking ? `<input type="checkbox" aria-label="Check ${escapeHtml(x.name)}" data-check="${escapeHtml(itemKey(x))}" ${checked[itemKey(x)] ? 'checked' : ''}>` : ''}
-          <label>${escapeHtml(x.quantity == null ? '' : `${x.quantity} × `)}${escapeHtml(x.name)}</label>${toolReference(x.name)?`<button type="button" class="tool-info" data-tool="${escapeHtml(x.name)}" aria-label="Reference for ${escapeHtml(x.name)}">Info</button>`:''}
-        </div>`).join('')}</div>
-    </section>`).join('');
-  container.querySelectorAll('[data-check]').forEach(el => el.addEventListener('change', () => {
-    checked[el.dataset.check] = el.checked;
-    store(checksKey, checked);renderProgress();renderMarkers();
+  return entries;
+}
+function allCheckUnits(compartment){
+  const records=compartment?items.filter(x=>String(x.compartment||'').toUpperCase()===compartment):items;
+  return groupedEntries(records);
+}
+function kitSignature(group){return JSON.stringify(group.members.map(({item,section})=>[item.name,item.quantity,item.location,section]));}
+function kitMode(group){return kitChecks[group.key]?.mode==='open'?'open':'sealed';}
+function reconcileKitChecks(){
+  let changed=false;
+  for(const group of allCheckUnits(null)){
+    if(group.type!=='kit')continue;
+    const saved=kitChecks[group.key];
+    if(saved && saved.signature!==kitSignature(group)){
+      delete kitChecks[group.key];
+      for(const {item} of group.members)delete checked[itemKey(item)];
+      changed=true;
+    }
+  }
+  if(changed){store(checksKey,checked);store(kitChecksKey,kitChecks);}
+}
+
+function kitComplete(group){
+  if(kitChecks[group.key]?.signature!==kitSignature(group))return false;
+  if(kitMode(group)==='sealed')return kitChecks[group.key]?.sealChecked===true;
+  return group.members.length>0 && group.members.every(entry=>checked[itemKey(entry.item)]===true);
+}
+function checkedCountInKit(group){return group.members.filter(entry=>checked[itemKey(entry.item)]===true).length;}
+function saveCheckState(){store(checksKey,checked);store(kitChecksKey,kitChecks);renderProgress();renderMarkers();}
+function equipmentLine(item,allowCheck=true){
+  const key=itemKey(item);
+  return `<div class="check-line equipment-row">
+    ${checking&&allowCheck?`<input type="checkbox" data-check="${escapeHtml(key)}" aria-label="Check ${escapeHtml(item.name)}" ${checked[key]?'checked':''}>`:''}
+    <label>${escapeHtml(item.quantity==null?'':`${item.quantity} × `)}${escapeHtml(item.name)}${item.sharedInventoryReference?'<span class="kit-shared-label">Shared-through reference</span>':''}</label>
+    ${toolReference(item.name)?`<button type="button" class="tool-info" data-tool="${escapeHtml(item.name)}" aria-label="Reference for ${escapeHtml(item.name)}">Info</button>`:''}
+  </div>`;
+}
+function kitCard(group){
+  const mode=kitMode(group),seal=kitChecks[group.key]?.sealChecked===true && kitChecks[group.key]?.signature===kitSignature(group);
+  const complete=kitComplete(group), expanded=expandedKits.has(group.key)||checking&&mode==='open';
+  const qty=group.members.length;
+  const status=!checking?`${qty} listed items inside`:mode==='sealed'?(seal?'Seal verified · contents not individually checked':'Awaiting seal verification'):`Open inspection · ${checkedCountInKit(group)}/${qty} checked`;
+  let prevSection='';
+  const memberLines=group.members.map(entry=>{
+    const heading=entry.section&&entry.section!==prevSection?`<h4 class="kit-section-heading">${escapeHtml(entry.section)}</h4>`:'';
+    prevSection=entry.section;
+    return heading+equipmentLine(entry.item,mode==='open');
+  }).join('');
+  return `<div class="c45-kit-card${complete?' is-complete':''}" data-kit="${escapeHtml(group.key)}">
+    <div class="c45-kit-heading">
+      <span class="c45-kit-symbol" aria-hidden="true">▣</span>
+      <div class="c45-kit-meta"><strong>${escapeHtml(group.name)}</strong><small>${escapeHtml(status)}</small></div>
+      <button type="button" class="c45-kit-toggle" data-kit-toggle="${escapeHtml(group.key)}" aria-expanded="${expanded}">${expanded?'Hide':'View'} contents <span aria-hidden="true">${expanded?'▴':'▾'}</span></button>
+    </div>
+    ${checking?(mode==='sealed'?`<div class="c45-kit-check-row">
+      <label class="c45-seal-label"><input type="checkbox" data-kit-seal="${escapeHtml(group.key)}" ${seal?'checked':''}> Seal intact and contents unchanged</label>
+      <button type="button" class="c45-kit-inspect" data-kit-inspect="${escapeHtml(group.key)}">Open / inspect kit</button>
+    </div>`:`<div class="c45-kit-inspection">Kit opened or changed: inspect every listed item. Completion requires ${qty} individual checks.</div>`):''}
+    ${expanded?`<div class="c45-kit-contents">${memberLines}</div>`:''}
+  </div>`;
+}
+function renderCompartment(){
+  renderCompartmentPhoto();renderProgress();
+  const list=filteredByComp(),container=$('compartmentItems');
+  if(!list.length){container.innerHTML='<div class="empty">Equipment list not entered for this compartment yet.</div>';return;}
+  const sections=new Map();
+  list.forEach(item=>{const shelf=String(item.location||'Equipment').trim()||'Equipment';if(!sections.has(shelf))sections.set(shelf,[]);sections.get(shelf).push(item);});
+  container.innerHTML=[...sections].map(([shelf,records])=>`<section class="equipment-shelf"><h3 class="equipment-shelf-title">${escapeHtml(shelf)}</h3><div class="equipment-shelf-list">${groupedEntries(records).map(entry=>entry.type==='kit'?kitCard(entry):equipmentLine(entry.item)).join('')}</div></section>`).join('');
+  container.querySelectorAll('[data-check]').forEach(el=>el.addEventListener('change',()=>{
+    checked[el.dataset.check]=el.checked;saveCheckState();renderCompartment();
   }));
   container.querySelectorAll('[data-tool]').forEach(el=>el.onclick=()=>openToolReference(el.dataset.tool));
+  const findGroup=k=>groupedEntries(list).find(g=>g.type==='kit'&&g.key===k);
+  container.querySelectorAll('[data-kit-toggle]').forEach(el=>el.onclick=()=>{
+    const k=el.dataset.kitToggle;if(expandedKits.has(k))expandedKits.delete(k);else expandedKits.add(k);
+    renderCompartment();
+  });
+  container.querySelectorAll('[data-kit-seal]').forEach(el=>el.addEventListener('change',()=>{
+    const g=findGroup(el.dataset.kitSeal);if(!g)return;
+    if(el.checked&&!confirm(`Confirm that the seal on "${g.name}" is intact, the kit has not been opened or modified, and you are authorized to use a seal check for this kit. Its contents will NOT be individually marked checked.`)){renderCompartment();return;}
+    kitChecks[g.key]={mode:'sealed',sealChecked:el.checked,signature:kitSignature(g)};saveCheckState();renderCompartment();
+  }));
+  container.querySelectorAll('[data-kit-inspect]').forEach(el=>el.onclick=()=>{
+    const g=findGroup(el.dataset.kitInspect);if(!g)return;
+    if(!confirm(`Open "${g.name}" for individual inspection? This clears any seal-only verification and requires each of its ${g.members.length} listed items to be checked.`))return;
+    kitChecks[g.key]={mode:'open',sealChecked:false,signature:kitSignature(g)};g.members.forEach(({item})=>delete checked[itemKey(item)]);
+    expandedKits.add(g.key);saveCheckState();renderCompartment();
+  });
 }
 // Compact equipment finder. Filters apply to the currently loaded (possibly Excel-imported) records.
 let listCompartment='ALL', listSort='compartment';
 function renderList(){
   const q=$('globalSearch').value.toLowerCase().trim();
-  const filtered=items.filter(x=>{
-    const compartment=String(x.compartment??'').trim().toUpperCase();
-    if(listCompartment!=='ALL' && compartment!==listCompartment)return false;
-    return !q || [x.name,x.compartment,x.location,x.kit].some(v=>String(v??'').toLowerCase().includes(q));
-  });
-  const compartmentRank=id=>{
-    const match=/^([LR])(\d+)$/.exec(String(id??'').toUpperCase());
-    return match?(match[1]==='L'?0:100)+Number(match[2]):id==='CAB'?200:id==='REAR'?201:999;
-  };
-  filtered.sort((a,b)=>{
-    if(listSort==='name')return String(a.name??'').localeCompare(String(b.name??'')) || compartmentRank(a.compartment)-compartmentRank(b.compartment);
-    if(listSort==='location')return String(a.location??'').localeCompare(String(b.location??'')) || String(a.name??'').localeCompare(String(b.name??''));
-    return compartmentRank(a.compartment)-compartmentRank(b.compartment) || String(a.location??'').localeCompare(String(b.location??'')) || String(a.name??'').localeCompare(String(b.name??''));
-  });
-  $('listCount').textContent=`${filtered.length} of ${items.length} equipment records`;
-  $('listResults').innerHTML=filtered.length?`<div class="inventory-table-scroll"><table class="inventory-table"><thead><tr><th scope="col">Equipment</th><th scope="col">Compartment</th><th scope="col">Shelf / location</th><th scope="col">Qty</th><th scope="col"><span class="sr-only">Open</span></th></tr></thead><tbody>${filtered.map(x=>{
-    const compartment=String(x.compartment??'').trim().toUpperCase();
-    const linked=['L1','L2','L3','L4','L5','L6','L7','L8','L9','R1','R2','R3','R4','R5','R6','R7','R8','R9','CAB','REAR'].includes(compartment);
-    return `<tr><td>${escapeHtml(x.name??'Unnamed equipment')}</td><td>${escapeHtml(compartment||'—')}</td><td>${escapeHtml(x.location||'—')}</td><td class="qty">${escapeHtml(x.quantity??'—')}</td><td>${linked?`<button type="button" class="inventory-open" data-open-compartment="${escapeHtml(compartment)}" aria-label="Open compartment ${escapeHtml(compartment)}">View</button>`:''}</td></tr>`;
+  const base=items.filter(x=>listCompartment==='ALL'||String(x.compartment??'').trim().toUpperCase()===listCompartment);
+  const list=[];
+  for(const entry of groupedEntries(base)){
+    if(entry.type==='item'){
+      const x=entry.item;
+      if(!q||[x.name,x.compartment,x.location].some(v=>String(v??'').toLowerCase().includes(q)))
+        list.push({name:x.name,compartment:x.compartment,location:x.location,quantity:x.quantity,kind:'item',kitKey:''});
+    }else{
+      const kitMatch=[entry.name,entry.compartment,entry.location].some(v=>String(v??'').toLowerCase().includes(q));
+      if(!q||kitMatch)list.push({name:entry.name,compartment:entry.compartment,location:entry.location,quantity:`Kit · ${entry.members.length} items`,kind:'kit',kitKey:entry.key});
+      else for(const m of entry.members){const x=m.item;
+        if(String(x.name??'').toLowerCase().includes(q)||String(m.section??'').toLowerCase().includes(q))
+          list.push({name:x.name,compartment:x.compartment,location:x.location,quantity:x.quantity,kind:'contained',kitKey:entry.key,inside:entry.name});
+      }
+    }
+  }
+  const rank=id=>{const m=/^([LR])(\d+)$/.exec(String(id??'').toUpperCase());return m?(m[1]==='L'?0:100)+Number(m[2]):id==='CAB'?200:id==='REAR'?201:999;};
+  list.sort((a,b)=>listSort==='name'?String(a.name).localeCompare(String(b.name))||rank(a.compartment)-rank(b.compartment):listSort==='location'?String(a.location).localeCompare(String(b.location))||String(a.name).localeCompare(String(b.name)):rank(a.compartment)-rank(b.compartment)||String(a.location).localeCompare(String(b.location))||String(a.name).localeCompare(String(b.name)));
+  $('listCount').textContent=`${list.length} displayed · ${items.length} source records${!q?' (kits collapsed)':''}`;
+  $('listResults').innerHTML=list.length?`<div class="inventory-table-scroll"><table class="inventory-table"><thead><tr><th scope="col">Equipment / kit</th><th scope="col">Compartment</th><th scope="col">Shelf / location</th><th scope="col">Qty</th><th scope="col"><span class="sr-only">Open</span></th></tr></thead><tbody>${list.map(x=>{
+    const compartment=String(x.compartment??'').trim().toUpperCase(),linked=/^(L[1-9]|R[1-9]|CAB|REAR)$/.test(compartment);
+    return `<tr class="${x.kind==='kit'?'list-kit-row':''}"><td>${x.kind==='kit'?'<span class="list-kit-symbol" aria-hidden="true">▣</span> ':''}${escapeHtml(x.name??'Unnamed equipment')}${x.inside?`<small class="list-inside">Inside ${escapeHtml(x.inside)}</small>`:''}</td><td>${escapeHtml(compartment||'—')}</td><td>${escapeHtml(x.location||'—')}</td><td class="qty">${escapeHtml(x.quantity??'—')}</td><td>${linked?`<button type="button" class="inventory-open" data-open-compartment="${escapeHtml(compartment)}" ${x.kitKey?`data-open-kit="${escapeHtml(x.kitKey)}"`:''}>View</button>`:''}</td></tr>`;
   }).join('')}</tbody></table></div>`:`<div class="empty">No equipment matches your search and compartment filter.</div>`;
   $('listResults').querySelectorAll('[data-open-compartment]').forEach(btn=>btn.addEventListener('click',()=>{
     const compartment=btn.dataset.openCompartment;
+    if(btn.dataset.openKit)expandedKits.add(btn.dataset.openKit);
     const next=compartment==='REAR'?'rear':compartment==='CAB'?'front':compartment.startsWith('L')?'driver':'passenger';
     setPage('map');setView(next);openDrawer(compartment);
   }));
@@ -130,15 +223,17 @@ function renderList(){
 function showPhoto(path){$('viewerImg').src=path;$('viewerCaption').textContent=path.split('/').pop();$('viewer').showModal();}
 function renderGallery(id,paths){const target=$(id);target.replaceChildren();paths.forEach((path,i)=>{const button=document.createElement('button');button.className='photo';const image=document.createElement('img');image.src=path;image.loading='lazy';image.alt='Source photo '+(i+1);const text=document.createElement('span');text.textContent=path.split('/').pop();button.append(image,text);button.addEventListener('click',()=>showPhoto(path));target.append(button);});}
 function init(){
+ if(data?.inventoryTranscription?.sourceType==='google_sheets'){const bar=document.querySelector('.info-bar');if(bar)bar.textContent=`Collapse 45 · Unit 3306 — Inventory synchronized from the Google Sheets master${data.inventoryRevision?' · Last sync: '+new Date(data.inventoryRevision).toLocaleString():''}. Confirm current equipment before operational use.`;}
  $('listCompartment').onchange=e=>{listCompartment=e.target.value;renderList();};$('listSort').onchange=e=>{listSort=e.target.value;renderList();};$('clearListFilters').onclick=()=>{listCompartment='ALL';listSort='compartment';$('listCompartment').value='ALL';$('listSort').value='compartment';$('globalSearch').value='';renderList();};
- positions=isAdmin?readStorage(markersKey,{}):{};checked=readStorage(checksKey,{})||{};const saved=isAdmin?readStorage(storageKey,null):null;items=Array.isArray(saved)?saved:(Array.isArray(data.items)?data.items:[]);rebuildKeys();
+ positions=isAdmin?readStorage(markersKey,{}):{};checked=readStorage(checksKey,{})||{};kitChecks=readStorage(kitChecksKey,{})||{};const saved=isAdmin?readStorage(storageKey,null):null;items=Array.isArray(saved)?saved:(Array.isArray(data.items)?data.items:[]);rebuildKeys();reconcileKitChecks();
  renderGallery('photos',data.photos||[]);renderGallery('sheetsGrid',data.sourceSheets||[]);
  document.querySelectorAll('[data-page]').forEach(b=>b.onclick=()=>setPage(b.dataset.page));document.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>setView(b.dataset.view));
  $('closeDrawer').onclick=closeDrawer;$('scrim').onclick=closeDrawer;
  $('checkToggle').onclick=()=>{checking=!checking;$('checkToggle').textContent=checking?'✓ Exit check mode':'☑ Check mode';$('checkToggle').classList.toggle('active',checking);$('checkToggle').setAttribute('aria-pressed',String(checking));if(selected)renderCompartment();else renderProgress();};
- $('checkAll').onclick=()=>{if(!checking||!confirm('Mark every inventory row in this compartment checked? Confirm only after physically checking them.'))return;filteredByComp().forEach(x=>{checked[itemKey(x)]=true});store(checksKey,checked);renderCompartment();renderMarkers();};
- $('clearChecks').onclick=()=>{filteredByComp().forEach(x=>{delete checked[itemKey(x)]});store(checksKey,checked);renderCompartment();renderMarkers();};
- $('resetAllChecks').onclick=()=>{if(!confirm('Start a new local check and clear all checkmarks?'))return;checked={};store(checksKey,checked);renderProgress();renderMarkers();if(selected)renderCompartment();};
+ $('checkAll').textContent='✓ Check loose items';
+ $('checkAll').onclick=()=>{if(!checking||!confirm('Mark only LOOSE inventory items in this compartment as checked? Each kit still requires its own seal confirmation or complete item-by-item inspection.'))return;allCheckUnits(selected).filter(e=>e.type==='item').forEach(e=>checked[itemKey(e.item)]=true);saveCheckState();renderCompartment();};
+ $('clearChecks').onclick=()=>{filteredByComp().forEach(x=>delete checked[itemKey(x)]);for(const e of allCheckUnits(selected))if(e.type==='kit')delete kitChecks[e.key];saveCheckState();renderCompartment();};
+ $('resetAllChecks').onclick=()=>{if(!confirm('Start a new local check and clear all item and kit-seal checks?'))return;checked={};kitChecks={};store(checksKey,checked);store(kitChecksKey,kitChecks);renderProgress();renderMarkers();if(selected)renderCompartment();};
  $('printComp').onclick=()=>window.print();$('printBtn').onclick=()=>window.print();$('themeBtn').onclick=()=>document.body.classList.toggle('light');
  $('globalSearch').addEventListener('input',()=>{if($('globalSearch').value.trim()){listCompartment='ALL';$('listCompartment').value='ALL';setPage('list');}renderList();});
  $('closeViewer').onclick=()=>$('viewer').close();$('closeTool').onclick=()=>$('toolDialog').close();document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('viewer').open&&!$('toolDialog').open)closeDrawer();});
@@ -331,9 +426,20 @@ function initExcelImport(){
   };
 }
 
-function compProgress(id){const rows=items.filter(x=>String(x.compartment).toUpperCase()===id);return {total:rows.length,done:rows.filter(x=>checked[itemKey(x)]===true).length};}
-function renderProgress(){const total=items.length,done=items.filter(x=>checked[itemKey(x)]===true).length;const pct=total?Math.round(done/total*100):0;$('overallProgressText').textContent=`${done} of ${total} rows checked (${pct}%)`;$('overallProgress').max=total||1;$('overallProgress').value=done;$('checkSummary').classList.toggle('hidden',!checking);$('checkAll').classList.toggle('hidden',!checking);$('clearChecks').classList.toggle('hidden',!checking);const p=compProgress(selected);$('compProgress').classList.toggle('hidden',!checking);$('compProgress').textContent=`${p.done} of ${p.total} inventory rows checked`;
- const target=$('checkCompartments');target.replaceChildren();for(const id of modes.flatMap(m=>defaultMarkers[m].map(x=>x[0]))){const p=compProgress(id);const b=document.createElement('button');b.className='check-chip'+(p.total&&p.done===p.total?' complete':'');b.textContent=`${id} · ${p.done}/${p.total}`;b.onclick=()=>{setPage('map');setView(id==='CAB'?'front':id==='REAR'?'rear':id[0]==='L'?'driver':'passenger');openDrawer(id);};target.append(b);}}
+function compProgress(id){const units=allCheckUnits(id);return {total:units.length,done:units.filter(e=>e.type==='kit'?kitComplete(e):checked[itemKey(e.item)]===true).length};}
+function renderProgress(){
+  const units=allCheckUnits(null),total=units.length,done=units.filter(e=>e.type==='kit'?kitComplete(e):checked[itemKey(e.item)]===true).length;
+  const pct=total?Math.round(done/total*100):0;
+  $('overallProgressText').textContent=`${done} of ${total} equipment / kits checked (${pct}%)`;
+  $('overallProgress').max=total||1;$('overallProgress').value=done;
+  $('checkSummary').classList.toggle('hidden',!checking);$('checkAll').classList.toggle('hidden',!checking);$('clearChecks').classList.toggle('hidden',!checking);
+  const p=compProgress(selected);$('compProgress').classList.toggle('hidden',!checking);$('compProgress').textContent=`${p.done} of ${p.total} equipment / kits checked · Sealed kits count as verified containers, NOT individually verified contents.`;
+  const target=$('checkCompartments');target.replaceChildren();
+  for(const id of modes.flatMap(m=>defaultMarkers[m].map(x=>x[0]))){
+    const p=compProgress(id),b=document.createElement('button');b.className='check-chip'+(p.total&&p.done===p.total?' complete':'');b.textContent=`${id} · ${p.done}/${p.total}`;
+    b.onclick=()=>{setPage('map');setView(id==='CAB'?'front':id==='REAR'?'rear':id[0]==='L'?'driver':'passenger');openDrawer(id);};target.append(b);
+  }
+}
 const toolRefs=[[/^Honda Generator/i,'Portable generator','Supplies electrical power to compatible equipment. Confirm the exact generator model, electrical ratings and manufacturer instructions.'],[/^Sked$/i,'Flexible rescue litter','A flexible patient packaging and transport device used in technical rescue.'],[/^Tri-Pod$/i,'Rescue tripod','An elevated anchor system for compatible rescue rigging. Configuration and loading require trained personnel and manufacturer guidance.'],[/^Stokes Basket$/i,'Rescue basket','A rigid litter used for patient transport and compatible rescue rigging.'],[/^Stanley Concrete Chain Saw$/i,'Concrete chain saw','A specialized saw for cutting concrete or masonry using compatible equipment.'],[/^Stanley Sump Pump$/i,'Sump pump','Removes accumulated water where the equipment and operating conditions are suitable.'],[/Search Camera/i,'Search camera','Helps rescuers visually examine restricted or inaccessible spaces.'],[/Bottle Jack with Handles/i,'Bottle jack','A hydraulic lifting device. Do not infer safe working limits from this reference.'],[/Cribbing$/i,'Cribbing','Wood members used in compatible stabilization and support systems.'],[/Paratech Struts$/i,'Rescue strut','A component of a compatible stabilization or shoring system. Exact capacity depends on model and configuration.'],[/Compound Miter Saw/i,'Miter saw','A saw used for dimensional lumber cuts, including shoring material preparation.'],[/^Stihl Chainsaw$/i,'Chainsaw','A powered saw used for compatible cutting tasks. Verify the actual model and chain.'],[/^Concrete Cutting Chainsaw$/i,'Concrete-cutting chainsaw','A specialized saw for concrete cutting with compatible chain and power supply.']];
 function toolReference(name){return toolRefs.find(x=>x[0].test(String(name)));}
 function openToolReference(name){const ref=toolReference(name);if(!ref)return;$('toolTitle').textContent=ref[1];$('toolItem').textContent=name;$('toolPurpose').textContent=ref[2];$('toolDialog').showModal();}
