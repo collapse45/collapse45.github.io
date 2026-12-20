@@ -1,4 +1,4 @@
-// v8.3.0: kit checks and Specs disclosure view; re-save offline snapshots for updated app and styles.
+// v8.3.1: kit checks and Specs disclosure view; re-save offline snapshots for updated app and styles.
 const PREFIX='c45-v8-snapshot-';const META='c45-v8-meta';const scope=new URL(self.registration.scope);const metaUrl=new URL('__offline_snapshot',scope).href;
 self.addEventListener('install',e=>e.waitUntil(self.skipWaiting()));self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
 async function meta(){const c=await caches.open(META);const r=await c.match(metaUrl);return r?await r.json():null;}

@@ -5,6 +5,7 @@ const storageKey = 'collapse45_reviewed_v2';
 const markersKey = 'collapse45_marker_positions_v2';
 const checksKey = 'collapse45_checks_v8';
 const kitChecksKey = 'collapse45_kit_checks_v1';
+const followUpsKey = 'collapse45_check_followups_v1';
 const isAdmin = document.body.dataset.admin === 'true' && ['localhost','127.0.0.1','[::1]'].includes(location.hostname);
 const modes = ['driver','passenger','front','rear'];
 const defaultMarkers = {
@@ -17,13 +18,13 @@ const defaultMarkers = {
   front: [['CAB',50.73,31.24]],
   rear: [['REAR',52.63,32.74]]
 };
-let data, items = [], view='driver', page='map', selected='', calibrating=false, checking=false, positions={}, checked={}, kitChecks={};
+let data, items = [], view='driver', page='map', selected='', calibrating=false, checking=false, positions={}, checked={}, kitChecks={}, followUps=[];
 const expandedKits = new Set();
 function readStorage(key, fallback) {try { const value=JSON.parse(localStorage.getItem(key));return value ?? fallback;}catch{return fallback;}}
 function store(key,value){try{localStorage.setItem(key,JSON.stringify(value));}catch{alert('This browser could not save locally. Use export to preserve your changes.');}}
 function saveItems(){rebuildKeys();reconcileKitChecks();store(storageKey,items);renderProgress();}
 function downloadJSON(name,obj){const a=document.createElement('a');const url=URL.createObjectURL(new Blob([JSON.stringify(obj,null,2)],{type:'application/json'}));a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1500);}
-function setPage(name){page=name;document.querySelectorAll('.page').forEach(el=>el.classList.toggle('hidden',el.id!=='page-'+name));document.querySelectorAll('[data-page]').forEach(el=>el.classList.toggle('active',el.dataset.page===name));if(name==='list')renderList();if(name!=='map')closeDrawer();}
+function setPage(name){page=name;document.querySelectorAll('.page').forEach(el=>el.classList.toggle('hidden',el.id!=='page-'+name));document.querySelectorAll('[data-page]').forEach(el=>el.classList.toggle('active',el.dataset.page===name));$('checkSummary')?.classList.toggle('hidden',!checking||name==='notes');if(name==='list')renderList();if(name!=='map')closeDrawer();}
 function setView(name){if(!modes.includes(name))return;view=name;document.querySelectorAll('[data-view]').forEach(el=>el.classList.toggle('selected',el.dataset.view===name));$('rigScroller').dataset.rigView=name;$('rigScroller').scrollLeft=0;$('rigImage').src=data.rigViews[name];$('rigImage').alt='Collapse 45 '+name+' view';selected='';closeDrawer();renderMarkers();}
 function mapMarkers(){return defaultMarkers[view].map(([id,x,y])=>({id,x:(isAdmin?positions[view]?.[id]?.x:undefined)??x,y:(isAdmin?positions[view]?.[id]?.y:undefined)??y}));}
 function renderMarkers(){const container=$('hotspots');container.replaceChildren();mapMarkers().forEach(marker=>{const el=document.createElement('button');el.type='button';el.className='hotspot'+(calibrating?' calibrating':'')+(selected===marker.id?' active':'');el.textContent=marker.id;const p=compProgress(marker.id);if(p.total&&p.done===p.total)el.classList.add('complete');el.title=calibrating?'Drag marker to the corresponding compartment door':`Open ${marker.id}`;el.setAttribute('aria-label',`Compartment ${marker.id}`);el.style.left=marker.x+'%';el.style.top=marker.y+'%';let dragging=false;el.addEventListener('pointerdown',e=>{if(!calibrating)return;dragging=true;el.setPointerCapture(e.pointerId);e.preventDefault();});el.addEventListener('pointermove',e=>{if(!dragging||!calibrating)return;const rect=container.getBoundingClientRect();const x=Math.max(2,Math.min(98,100*(e.clientX-rect.left)/rect.width));const y=Math.max(9,Math.min(91,100*(e.clientY-rect.top)/rect.height));el.style.left=x+'%';el.style.top=y+'%';positions[view] ??={};positions[view][marker.id]={x:+x.toFixed(2),y:+y.toFixed(2)};});el.addEventListener('pointerup',()=>{if(dragging){dragging=false;store(markersKey,positions);$('mapStatus').textContent='Marker position saved in this browser.';}});el.addEventListener('click',()=>{if(!calibrating)openDrawer(marker.id);});container.append(el);});}
@@ -134,26 +135,25 @@ function equipmentLine(item,allowCheck=true){
   </div>`;
 }
 function kitCard(group){
-  const mode=kitMode(group),seal=kitChecks[group.key]?.sealChecked===true && kitChecks[group.key]?.signature===kitSignature(group);
-  const complete=kitComplete(group), expanded=expandedKits.has(group.key)||checking&&mode==='open';
+  const mode=kitMode(group), seal=kitChecks[group.key]?.sealChecked===true && kitChecks[group.key]?.signature===kitSignature(group);
+  const complete=kitComplete(group), expanded=expandedKits.has(group.key)||(checking&&mode==='open');
   const qty=group.members.length;
-  const status=!checking?`${qty} listed items inside`:mode==='sealed'?(seal?'Seal verified · contents not individually checked':'Awaiting seal verification'):`Open inspection · ${checkedCountInKit(group)}/${qty} checked`;
+  const status=!checking?`${qty} items inside`:mode==='sealed'?(seal?'Seal verified · contents not individually checked':`${qty} items inside`):`${checkedCountInKit(group)}/${qty} items checked`;
   let prevSection='';
   const memberLines=group.members.map(entry=>{
     const heading=entry.section&&entry.section!==prevSection?`<h4 class="kit-section-heading">${escapeHtml(entry.section)}</h4>`:'';
     prevSection=entry.section;
     return heading+equipmentLine(entry.item,mode==='open');
   }).join('');
-  return `<div class="c45-kit-card${complete?' is-complete':''}" data-kit="${escapeHtml(group.key)}">
-    <div class="c45-kit-heading">
-      <span class="c45-kit-symbol" aria-hidden="true">▣</span>
-      <div class="c45-kit-meta"><strong>${escapeHtml(group.name)}</strong><small>${escapeHtml(status)}</small></div>
-      <button type="button" class="c45-kit-toggle" data-kit-toggle="${escapeHtml(group.key)}" aria-expanded="${expanded}">${expanded?'Hide':'View'} contents <span aria-hidden="true">${expanded?'▴':'▾'}</span></button>
+  return `<div class="c45-kit-row${complete?' is-complete':''}" data-kit="${escapeHtml(group.key)}">
+    <div class="c45-kit-heading equipment-row">
+      <div class="c45-kit-meta"><strong>${escapeHtml(group.name)}</strong><small>Kit / bag · ${escapeHtml(status)}</small></div>
+      ${checking&&mode==='open'?'<span class="c45-kit-open-indicator">Inspecting</span>':`<button type="button" class="c45-kit-toggle" data-kit-toggle="${escapeHtml(group.key)}" aria-expanded="${expanded}" aria-label="${expanded?'Hide':'Show'} contents of ${escapeHtml(group.name)}">${expanded?'Hide':'Contents'} <span aria-hidden="true">${expanded?'⌃':'⌄'}</span></button>`}
     </div>
     ${checking?(mode==='sealed'?`<div class="c45-kit-check-row">
-      <label class="c45-seal-label"><input type="checkbox" data-kit-seal="${escapeHtml(group.key)}" ${seal?'checked':''}> Seal intact and contents unchanged</label>
-      <button type="button" class="c45-kit-inspect" data-kit-inspect="${escapeHtml(group.key)}">Open / inspect kit</button>
-    </div>`:`<div class="c45-kit-inspection">Kit opened or changed: inspect every listed item. Completion requires ${qty} individual checks.</div>`):''}
+      <label class="c45-seal-label"><input type="checkbox" data-kit-seal="${escapeHtml(group.key)}" ${seal?'checked':''}> Seal intact / contents unchanged</label>
+      <button type="button" class="c45-kit-inspect" data-kit-inspect="${escapeHtml(group.key)}">Open & inspect</button>
+    </div>`:`<div class="c45-kit-inspection">Kit opened or modified — verify every listed item.</div>`):''}
     ${expanded?`<div class="c45-kit-contents">${memberLines}</div>`:''}
   </div>`;
 }
@@ -184,6 +184,81 @@ function renderCompartment(){
     kitChecks[g.key]={mode:'open',sealChecked:false,signature:kitSignature(g)};g.members.forEach(({item})=>delete checked[itemKey(item)]);
     expandedKits.add(g.key);saveCheckState();renderCompartment();
   });
+}
+// Check follow-ups are local review notes, NOT edits to the Google Sheets master.
+// A new equipment check does not erase pending follow-ups.
+const C45_FOLLOWUP_TYPES={add:'Add to inventory',verify:'Verify item / count',correct:'Correct inventory record',other:'Other check note'};
+function noteCompartmentOptions(){return ['L1','L2','L3','L4','L5','L6','L7','L8','L9','R1','R2','R3','R4','R5','R6','R7','R8','R9','REAR','CAB'];}
+function freshNoteId(){return 'n'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,10);}
+function saveFollowUps(){store(followUpsKey,followUps);renderFollowUps();}
+function openNoteEntry(compartment=''){
+  setPage('notes');
+  $('noteCompartment').value=noteCompartmentOptions().includes(compartment)?compartment:'';
+  $('noteName').focus();
+}
+function csvValue(v){
+  const str=String(v??'');
+  // Prevent exported notes from being interpreted as spreadsheet formulas on CSV import.
+  const safe=/^[\s]*[=+@\-\t\r]/.test(str)?"'"+str:str;
+  return '"'+safe.replaceAll('"','""')+'"';
+}
+function downloadCSV(name,lines){
+  const text='\uFEFF'+lines.map(row=>row.map(csvValue).join(',')).join('\r\n');
+  const url=URL.createObjectURL(new Blob([text],{type:'text/csv;charset=utf-8'}));
+  const a=document.createElement('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1500);
+}
+function renderFollowUps(){
+  const pending=followUps.filter(n=>!n.resolved).length;
+  $('noteCount').textContent=pending?`Notes · ${pending}`:'Notes';
+  $('notesCount').textContent=`${pending} pending · ${followUps.length} total`;
+  const list=$('notesList');
+  if(!followUps.length){list.innerHTML='<p class="empty">No follow-ups recorded. During a check, open a compartment and select “Add note” to document an item for later review.</p>';return;}
+  const sorted=[...followUps].sort((a,b)=>(a.resolved===b.resolved?0:a.resolved?1:-1)||String(b.createdAt).localeCompare(String(a.createdAt)));
+  list.innerHTML=sorted.map(n=>`<article class="followup-entry${n.resolved?' resolved':''}" data-note="${escapeHtml(n.id)}">
+    <div class="followup-head"><div><span class="followup-comp">${escapeHtml(n.compartment||'Unassigned')}</span> <span class="followup-kind">${escapeHtml(C45_FOLLOWUP_TYPES[n.type]||C45_FOLLOWUP_TYPES.other)}</span></div><span class="followup-state">${n.resolved?'Resolved':'Pending'}</span></div>
+    <strong class="followup-item">${escapeHtml(n.name)}</strong>
+    ${n.details?`<p class="followup-details">${escapeHtml(n.details)}</p>`:''}
+    <div class="followup-actions"><small>${escapeHtml(new Date(n.createdAt).toLocaleString())}</small><div>
+      <button type="button" class="outline" data-note-resolve="${escapeHtml(n.id)}">${n.resolved?'Reopen':'Mark resolved'}</button>
+      <button type="button" class="outline" data-note-delete="${escapeHtml(n.id)}">Delete</button>
+    </div></div>
+  </article>`).join('');
+  list.querySelectorAll('[data-note-resolve]').forEach(b=>b.onclick=()=>{const n=followUps.find(x=>x.id===b.dataset.noteResolve);if(!n)return;n.resolved=!n.resolved;n.updatedAt=new Date().toISOString();saveFollowUps();});
+  list.querySelectorAll('[data-note-delete]').forEach(b=>b.onclick=()=>{const n=followUps.find(x=>x.id===b.dataset.noteDelete);if(!n||!confirm(`Delete follow-up "${n.name}" from this device? This cannot be undone.`))return;followUps=followUps.filter(x=>x.id!==n.id);saveFollowUps();});
+}
+function initFollowUps(){
+  followUps=readStorage(followUpsKey,[]);
+  if(!Array.isArray(followUps))followUps=[];
+  const select=$('noteCompartment');
+  for(const comp of noteCompartmentOptions()){const option=document.createElement('option');option.value=comp;option.textContent=comp;select.append(option);}
+  $('noteForm').onsubmit=e=>{
+    e.preventDefault();
+    const name=$('noteName').value.trim(),details=$('noteDetails').value.trim();
+    if(!name)return;
+    const now=new Date().toISOString();
+    followUps.push({id:freshNoteId(),createdAt:now,updatedAt:now,type:$('noteType').value,compartment:select.value,name,details,resolved:false});
+    saveFollowUps();
+    $('noteName').value='';$('noteDetails').value='';$('noteName').focus();
+  };
+  $('noteExportCSV').onclick=()=>downloadCSV('Collapse45_Inventory_Followups.csv',[
+    ['Status','Compartment','Action','Item / kit','Details / reason','Created','Updated'],
+    ...followUps.map(n=>[n.resolved?'Resolved':'Pending',n.compartment,C45_FOLLOWUP_TYPES[n.type]||n.type,n.name,n.details,n.createdAt,n.updatedAt])
+  ]);
+  $('noteExportJSON').onclick=()=>downloadJSON('Collapse45_Inventory_Followups_Backup.json',{version:1,source:'Collapse 45 local check notes',exportedAt:new Date().toISOString(),notes:followUps});
+  $('noteCopy').onclick=async()=>{
+    const lines=followUps.filter(n=>!n.resolved).map(n=>`[${n.compartment||'Unassigned'}] ${C45_FOLLOWUP_TYPES[n.type]||n.type}: ${n.name}${n.details?' — '+n.details:''}`);
+    if(!lines.length){alert('No pending follow-ups to copy.');return;}
+    try{await navigator.clipboard.writeText(lines.join('\n'));$('noteCopyStatus').textContent='Pending notes copied.';}
+    catch{$('noteCopyStatus').textContent='Clipboard unavailable. Use Export CSV instead.';}
+  };
+  $('noteClearResolved').onclick=()=>{
+    const count=followUps.filter(n=>n.resolved).length;
+    if(!count||!confirm(`Remove ${count} resolved follow-up(s) from this device? Export a backup first if needed.`))return;
+    followUps=followUps.filter(n=>!n.resolved);saveFollowUps();
+  };
+  $('openNotesFromChecks').onclick=()=>openNoteEntry('');
+  $('addCompartmentNote').onclick=()=>openNoteEntry(selected);
+  renderFollowUps();
 }
 // Compact equipment finder. Filters apply to the currently loaded (possibly Excel-imported) records.
 let listCompartment='ALL', listSort='compartment';
@@ -226,7 +301,7 @@ function init(){
  if(data?.inventoryTranscription?.sourceType==='google_sheets'){const bar=document.querySelector('.info-bar');if(bar)bar.textContent=`Collapse 45 · Unit 3306 — Inventory synchronized from the Google Sheets master${data.inventoryRevision?' · Last sync: '+new Date(data.inventoryRevision).toLocaleString():''}. Confirm current equipment before operational use.`;}
  $('listCompartment').onchange=e=>{listCompartment=e.target.value;renderList();};$('listSort').onchange=e=>{listSort=e.target.value;renderList();};$('clearListFilters').onclick=()=>{listCompartment='ALL';listSort='compartment';$('listCompartment').value='ALL';$('listSort').value='compartment';$('globalSearch').value='';renderList();};
  positions=isAdmin?readStorage(markersKey,{}):{};checked=readStorage(checksKey,{})||{};kitChecks=readStorage(kitChecksKey,{})||{};const saved=isAdmin?readStorage(storageKey,null):null;items=Array.isArray(saved)?saved:(Array.isArray(data.items)?data.items:[]);rebuildKeys();reconcileKitChecks();
- renderGallery('photos',data.photos||[]);renderGallery('sheetsGrid',data.sourceSheets||[]);
+ renderGallery('photos',data.photos||[]);renderGallery('sheetsGrid',data.sourceSheets||[]);initFollowUps();
  document.querySelectorAll('[data-page]').forEach(b=>b.onclick=()=>setPage(b.dataset.page));document.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>setView(b.dataset.view));
  $('closeDrawer').onclick=closeDrawer;$('scrim').onclick=closeDrawer;
  $('checkToggle').onclick=()=>{checking=!checking;$('checkToggle').textContent=checking?'✓ Exit check mode':'☑ Check mode';$('checkToggle').classList.toggle('active',checking);$('checkToggle').setAttribute('aria-pressed',String(checking));if(selected)renderCompartment();else renderProgress();};
@@ -432,7 +507,7 @@ function renderProgress(){
   const pct=total?Math.round(done/total*100):0;
   $('overallProgressText').textContent=`${done} of ${total} equipment / kits checked (${pct}%)`;
   $('overallProgress').max=total||1;$('overallProgress').value=done;
-  $('checkSummary').classList.toggle('hidden',!checking);$('checkAll').classList.toggle('hidden',!checking);$('clearChecks').classList.toggle('hidden',!checking);
+  $('checkSummary').classList.toggle('hidden',!checking||page==='notes');$('checkAll').classList.toggle('hidden',!checking);$('clearChecks').classList.toggle('hidden',!checking);$('addCompartmentNote').classList.toggle('hidden',!checking);
   const p=compProgress(selected);$('compProgress').classList.toggle('hidden',!checking);$('compProgress').textContent=`${p.done} of ${p.total} equipment / kits checked · Sealed kits count as verified containers, NOT individually verified contents.`;
   const target=$('checkCompartments');target.replaceChildren();
   for(const id of modes.flatMap(m=>defaultMarkers[m].map(x=>x[0]))){
